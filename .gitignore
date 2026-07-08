@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+outputs/
+# Large checkpoint weights — keep out of git; see README for how to obtain.
+cache/*.pt

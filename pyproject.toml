@@ -1,0 +1,34 @@
+[project]
+name = "yam-sim"
+version = "0.1.0"
+description = "Standalone MuJoCo-Warp put-bottles simulation + ABC-DiT checkpoint eval (YAM dual-arm)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "torch==2.11.0+cu128",
+    "mujoco",
+    "mujoco-warp",
+    "warp-lang",
+    "imageio[ffmpeg]",
+    # CLIP text tokenizer used by the policy prompt encoder.
+    "ftfy",
+    "regex",
+    # tyro powers the dataclass CLI configs.
+    "tyro",
+]
+
+[project.optional-dependencies]
+# Live viser viewer (viz_policy.py). Not needed for random-action or eval_policy.
+viz = [
+    "viser",
+    "mjviser",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
