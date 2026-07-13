@@ -132,6 +132,37 @@ conda run -n abc python viz_policy.py --sim.checkpoint cache/bottles_75k.pt --po
 
 Opens a viser window at `localhost:8080`.
 
+## 3. Real-time teleoperation (keyboard + IK, over the LAN)
+
+Drive the arms yourself from a second machine — no checkpoint needed. The GPU
+box runs the sim + rendering (**server**); a laptop/desktop with a monitor and
+keyboard runs a thin **client** that captures the keyboard and displays the
+streamed video. Keys map to a world-frame Cartesian twist, damped least-squares
+IK (`mj_jacSite`, targeting each arm's `*_grasp_site`) turns that into 14-dim
+joint targets, and CPU physics + GPU rendering stream JPEG frames back over one
+websocket. See [`teleop/README.md`](teleop/README.md) for full details.
+
+On the GPU box (server):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 conda run -n abc python teleop/teleop_server.py \
+    --host 0.0.0.0 --port 8765 --cameras top,left,right
+```
+
+On the machine with your monitor/keyboard (client):
+
+```bash
+pip install pygame websockets numpy           # one-time
+python teleop/teleop_client.py --host <SERVER_IP> --port 8765
+```
+
+Click the window to focus it, then: **W/A/S/D** translate xy, **Q/E** up/down,
+**I/J/K/L/U/O** rotate, **F/G** close/open gripper, **TAB** switch arm, **R**
+reset, **ESC** quit. Physics runs on CPU (`step_one_vanilla`, ~2.6 ms/step —
+MuJoCo-Warp GPU physics is built for batched sim and is ~113 ms on one world);
+GPU rendering is the cap, giving ~23 fps (1 camera) to ~18 fps (3 cameras).
+SpaceMouse is a drop-in next step — the server IK already consumes a 6-DOF twist.
+
 ## Choosing a GPU
 
 For **eval** the physics sim (MuJoCo-Warp) and the policy (PyTorch) must run on
