@@ -24,6 +24,18 @@ viz = [
     "viser",
     "mjviser",
 ]
+# Real-time teleop (teleop/). The sim server needs websockets + pillow; the
+# client also needs pygame. Install this extra on the GPU box (machine B).
+teleop = [
+    "websockets",
+    "pillow",
+    "pygame",
+]
+# SpaceMouse client (teleop/spacemouse_client.py), on the input machine (A).
+# Also needs the hidapi C library + a udev rule -- see teleop/README.md.
+spacemouse = [
+    "pyspacemouse",
+]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }

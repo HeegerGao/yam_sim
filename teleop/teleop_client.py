@@ -89,7 +89,6 @@ def main():
     pygame.display.set_caption("YAM teleop")
     screen = None
     clock = pygame.time.Clock()
-    prev_keys_sent = None
     running = True
 
     while running and store.alive:

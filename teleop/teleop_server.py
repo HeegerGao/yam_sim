@@ -19,9 +19,25 @@ Design notes
   letting the PD track them is exactly how the policy drives the arms.
 
 Protocol (one websocket):
-    client -> server : JSON text {"keys": ["w","a",...]}   (held keys)
+    client -> server : JSON text, one of
+        {"keys": ["w","a",...]}                        (held keys; keyboard client)
+        {"arms": {"left":  {"axes": [x,y,z,rx,ry,rz], "grip": 0..1},
+                  "right": {...}},                     (analog; SpaceMouse client)
+         "reset": <int seq>}
+        {"axes": [...], "grip": 0..1, "arm": "left"|"right", "reset": <int seq>}
+                                                       (legacy single-arm analog)
     server -> client : binary JPEG frame (stacked cameras)
     server -> client : JSON text {"type":"status", ...}
+
+The input modes differ in who owns state. In "keys" mode the server owns the
+active arm and edge-detects TAB/R. In "axes" mode the *client* owns them: it
+addresses each arm explicitly (idempotent, no lost toggles) and sends a
+monotonically increasing ``reset`` counter the server edge-detects. ``axes`` are
+normalized to [-1,1] and scaled here by LIN_SPEED/ANG_SPEED, so the motion rate
+is set by the server's dt and does not depend on the client's send rate.
+
+Both arms are driven every step in "axes" mode, so two SpaceMice can command
+left and right simultaneously. An arm omitted from ``arms`` holds still.
 
 Run:
     conda run -n yam_sim python teleop/teleop_server.py --host 0.0.0.0 --port 8765
@@ -65,6 +81,7 @@ ANG_KEYS = {
     "j": (2, +1.0), "l": (2, -1.0),   # yaw
     "u": (0, +1.0), "o": (0, -1.0),   # roll
 }
+INPUT_TIMEOUT = 0.5  # s without an axes msg -> zero the twist (client dropped)
 GRIP_CLOSE_KEY = "f"
 GRIP_OPEN_KEY = "g"
 ARM_TOGGLE_KEY = "tab"
@@ -74,7 +91,14 @@ RESET_KEY = "r"
 @dataclass
 class Shared:
     lock: threading.Lock = field(default_factory=threading.Lock)
+    mode: str = "keys"                 # "keys" (keyboard client) | "axes" (SpaceMouse)
     keys: frozenset = field(default_factory=frozenset)
+    # --- axes mode: per-arm, so both arms can be driven at once ---
+    axes: dict = field(default_factory=lambda: {a: np.zeros(6) for a in ARMS})
+    grip_target: dict = field(default_factory=lambda: {a: 0.0 for a in ARMS})
+    reset_seq: int = 0
+    last_rx: float = 0.0               # perf_counter of last axes msg; drives the watchdog
+    # --- outputs ---
     frame_jpeg: bytes = b""
     frame_id: int = 0
     active_arm: str = "right"
@@ -139,6 +163,13 @@ class ArmIK:
         gi = self.arm_grip_idx[arm]
         self.q_cmd[gi] = float(np.clip(self.q_cmd[gi] + delta, 0.0, 1.0))
 
+    def ramp_gripper(self, arm: str, target: float, dt: float):
+        """Move the active arm's gripper toward an absolute target, rate-limited."""
+        gi = self.arm_grip_idx[arm]
+        step = GRIP_SPEED * dt
+        cur = self.q_cmd[gi]
+        self.q_cmd[gi] = float(np.clip(np.clip(target, cur - step, cur + step), 0.0, 1.0))
+
     def action(self) -> np.ndarray:
         return self.q_cmd.astype(np.float32)
 
@@ -193,10 +224,83 @@ def keys_to_twist(keys: frozenset, dt: float):
     return np.concatenate([v * dt, w * dt]), grip
 
 
+def _parse_arm_entry(entry) -> tuple:
+    """{"axes":[6], "grip":0..1} -> (axes, grip_or_None). Raises ValueError if bad."""
+    if not isinstance(entry, dict):
+        raise ValueError("arm entry must be an object")
+    a = np.asarray(entry["axes"], dtype=np.float64).ravel()
+    if a.size != 6 or not np.all(np.isfinite(a)):
+        raise ValueError("axes must be 6 finite numbers")
+    grip = entry.get("grip")
+    grip = None if grip is None else float(np.clip(float(grip), 0.0, 1.0))
+    return np.clip(a, -1.0, 1.0), grip
+
+
+def apply_client_msg(shared: "Shared", data) -> bool:
+    """Fold one decoded client message into ``shared``. True if it was understood."""
+    if not isinstance(data, dict):
+        return False
+    try:
+        if "arms" in data or "axes" in data:
+            # Decode everything up front so a malformed field can't half-apply.
+            if "arms" in data:
+                arms = data["arms"]
+                if not isinstance(arms, dict) or not arms:
+                    return False
+                if any(a not in ARMS for a in arms):
+                    return False
+                parsed = {arm: _parse_arm_entry(e) for arm, e in arms.items()}
+            else:
+                # Legacy single-arm form: {"axes":[...], "grip":..., "arm":...}
+                arm = data.get("arm")
+                if arm not in ARMS:
+                    return False
+                parsed = {arm: _parse_arm_entry(data)}
+            reset = data.get("reset")
+            reset = None if reset is None else int(reset)
+            now = time.perf_counter()
+            with shared.lock:
+                shared.mode = "axes"
+                shared.last_rx = now
+                for arm in ARMS:
+                    if arm in parsed:
+                        axes, grip = parsed[arm]
+                        shared.axes[arm] = axes
+                        if grip is not None:
+                            shared.grip_target[arm] = grip
+                    else:
+                        shared.axes[arm] = np.zeros(6)  # unaddressed arm holds still
+                if reset is not None:
+                    shared.reset_seq = reset
+            return True
+        if "keys" in data:
+            keys = frozenset(str(k).lower() for k in data["keys"])
+            with shared.lock:
+                shared.mode = "keys"
+                shared.keys = keys
+            return True
+    except (TypeError, ValueError, KeyError):
+        return False
+    return False
+
+
+def axes_to_twist(axes: np.ndarray, dt: float) -> np.ndarray:
+    """Normalized [-1,1] 6-axis input -> world-frame twist increment for one step."""
+    a = np.clip(np.asarray(axes, dtype=np.float64), -1.0, 1.0)
+    return np.concatenate([a[:3] * LIN_SPEED * dt, a[3:6] * ANG_SPEED * dt])
+
+
 def encode_jpeg(rgb: np.ndarray, quality: int) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(rgb).save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
+
+
+def reset_env(env, ik_ref, renderer, seed_box):
+    seed_box[0] += 1
+    env.reset(seed=seed_box[0])
+    ik_ref[0] = ArmIK(env)      # new scene -> fresh q_cmd + scratch
+    renderer.build()            # new warp sim -> rebuild render context
 
 
 def apply_edges(keys, prev, arm, env, ik_ref, renderer, seed_box):
@@ -204,30 +308,45 @@ def apply_edges(keys, prev, arm, env, ik_ref, renderer, seed_box):
     if ARM_TOGGLE_KEY in keys and ARM_TOGGLE_KEY not in prev:
         arm = "left" if arm == "right" else "right"
     if RESET_KEY in keys and RESET_KEY not in prev:
-        seed_box[0] += 1
-        env.reset(seed=seed_box[0])
-        ik_ref[0] = ArmIK(env)      # new scene -> fresh q_cmd + scratch
-        renderer.build()            # new warp sim -> rebuild render context
+        reset_env(env, ik_ref, renderer, seed_box)
     return arm
 
 
 def sim_loop(env, ik_ref, renderer, shared, jpeg_quality, seed_box):
     dt = env.control_decimation * env.scene.timestep  # ~0.034 s
     prev_keys = frozenset()
+    last_reset_seq = 0
     next_t = time.perf_counter()
     fps_t, fps_n = next_t, 0
     while shared.running:
         with shared.lock:
-            keys, arm = shared.keys, shared.active_arm
+            mode, arm = shared.mode, shared.active_arm
+            keys = shared.keys
+            axes = {a: shared.axes[a].copy() for a in ARMS}
+            grip_target = dict(shared.grip_target)
+            reset_seq, last_rx = shared.reset_seq, shared.last_rx
 
-        arm = apply_edges(keys, prev_keys, arm, env, ik_ref, renderer, seed_box)
-        prev_keys = keys
-        ik = ik_ref[0]
+        if mode == "axes":
+            # Client owns the arms + reset; a bumped counter means a fresh R press.
+            if reset_seq != last_reset_seq:
+                last_reset_seq = reset_seq
+                reset_env(env, ik_ref, renderer, seed_box)
+        else:
+            arm = apply_edges(keys, prev_keys, arm, env, ik_ref, renderer, seed_box)
+            prev_keys = keys
 
-        twist6, grip = keys_to_twist(keys, dt)
-        ik.step(arm, twist6)
-        if grip:
-            ik.set_gripper(arm, grip)
+        ik = ik_ref[0]  # after a reset this is a new ArmIK
+        if mode == "axes":
+            if time.perf_counter() - last_rx > INPUT_TIMEOUT:
+                axes = {a: np.zeros(6) for a in ARMS}  # client dropped: freeze
+            for a in ARMS:  # both arms every step -> two SpaceMice work at once
+                ik.step(a, axes_to_twist(axes[a], dt))
+                ik.ramp_gripper(a, grip_target[a], dt)
+        else:
+            twist6, grip = keys_to_twist(keys, dt)
+            ik.step(arm, twist6)
+            if grip:
+                ik.set_gripper(arm, grip)
 
         env.step_one_vanilla(ik.action())
         rgb = renderer.render()
@@ -268,9 +387,7 @@ async def serve(shared, args, cameras):
                     data = json.loads(msg)
                 except Exception:
                     continue
-                if "keys" in data:
-                    with shared.lock:
-                        shared.keys = frozenset(str(k).lower() for k in data["keys"])
+                apply_client_msg(shared, data)
 
         async def send_task():
             last = -1
@@ -279,10 +396,11 @@ async def serve(shared, args, cameras):
                 with shared.lock:
                     fid, jpeg = shared.frame_id, shared.frame_jpeg
                     arm, binbin, fps = shared.active_arm, shared.bottles_in_bin, shared.fps
+                    mode = shared.mode
                 if jpeg and fid != last:
                     last = fid
                     await ws.send(jpeg)
-                    await ws.send(json.dumps({"type": "status", "arm": arm,
+                    await ws.send(json.dumps({"type": "status", "arm": arm, "mode": mode,
                                               "bottles_in_bin": binbin, "fps": round(fps, 1)}))
                 await asyncio.sleep(period)
 

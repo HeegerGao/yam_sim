@@ -23,6 +23,11 @@ yam_sim/
 │   ├── fast_inference.py    # bf16 + torch.compile + CUDA-graph inference
 │   ├── preprocess.py        # normalization / image preprocessing
 │   └── third_party/         # DINOv3 & CLIP license texts
+├── teleop/                   # real-time teleoperation over the LAN (no checkpoint)
+│   ├── teleop_server.py     # sim + IK + GPU render + JPEG stream (runs on the GPU box)
+│   ├── teleop_client.py     # keyboard client
+│   ├── spacemouse_client.py # SpaceMouse client — 1 puck = 1 arm, 2 pucks = both arms
+│   └── README.md            # setup, controls, dual-arm walkthrough, protocol
 ├── assets/put_bottles/       # MuJoCo scene XML + YAM meshes/textures
 └── cache/
     ├── bottles_75k.pt       # pretrained 75k-step policy (~7.7 GB)
@@ -132,36 +137,48 @@ conda run -n abc python viz_policy.py --sim.checkpoint cache/bottles_75k.pt --po
 
 Opens a viser window at `localhost:8080`.
 
-## 3. Real-time teleoperation (keyboard + IK, over the LAN)
+## 3. Real-time teleoperation (keyboard or SpaceMouse, over the LAN)
 
 Drive the arms yourself from a second machine — no checkpoint needed. The GPU
-box runs the sim + rendering (**server**); a laptop/desktop with a monitor and
-keyboard runs a thin **client** that captures the keyboard and displays the
-streamed video. Keys map to a world-frame Cartesian twist, damped least-squares
-IK (`mj_jacSite`, targeting each arm's `*_grasp_site`) turns that into 14-dim
-joint targets, and CPU physics + GPU rendering stream JPEG frames back over one
-websocket. See [`teleop/README.md`](teleop/README.md) for full details.
+box runs the sim + rendering (**server**, machine B); a laptop/desktop with a
+monitor and your input device runs a thin **client** (machine A) that captures
+input and displays the streamed video. Input maps to a world-frame Cartesian
+twist, damped least-squares IK (`mj_jacSite`, targeting each arm's
+`*_grasp_site`) turns that into 14-dim joint targets, and CPU physics + GPU
+rendering stream JPEG frames back over one websocket.
 
-On the GPU box (server):
+**With two SpaceMice you get true bimanual teleop** — the server steps both arms
+every tick, so left and right move at the same time (not fast arm-switching).
+
+**→ Full setup, controls, and the dual-arm walkthrough: [`teleop/README.md`](teleop/README.md).**
+
+On the GPU box (server, B):
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 conda run -n abc python teleop/teleop_server.py \
     --host 0.0.0.0 --port 8765 --cameras top,left,right
 ```
 
-On the machine with your monitor/keyboard (client):
+On the machine with your monitor (client, A) — pick one:
 
 ```bash
-pip install pygame websockets numpy           # one-time
+pip install pygame websockets numpy                 # one-time (keyboard)
 python teleop/teleop_client.py --host <SERVER_IP> --port 8765
+
+pip install pyspacemouse                            # one-time (SpaceMouse; also
+sudo apt install -y libhidapi-dev libhidapi-hidraw0  # needs the hidapi C lib + a
+                                                    # udev rule — see teleop/README.md)
+python teleop/spacemouse_client.py --host <SERVER_IP> --port 8765
 ```
 
-Click the window to focus it, then: **W/A/S/D** translate xy, **Q/E** up/down,
-**I/J/K/L/U/O** rotate, **F/G** close/open gripper, **TAB** switch arm, **R**
-reset, **ESC** quit. Physics runs on CPU (`step_one_vanilla`, ~2.6 ms/step —
-MuJoCo-Warp GPU physics is built for batched sim and is ~113 ms on one world);
-GPU rendering is the cap, giving ~23 fps (1 camera) to ~18 fps (3 cameras).
-SpaceMouse is a drop-in next step — the server IK already consumes a 6-DOF twist.
+The SpaceMouse client auto-detects how many pucks are plugged in: one drives the
+active arm (`TAB` switches), two drive **both arms at once**, one puck each.
+Keyboard controls: **W/A/S/D** translate xy, **Q/E** up/down, **I/J/K/L/U/O**
+rotate, **F/G** close/open gripper, **TAB** switch arm, **R** reset, **ESC** quit.
+
+Physics runs on CPU (`step_one_vanilla`, ~2.6 ms/step — MuJoCo-Warp GPU physics
+is built for batched sim and is ~113 ms on one world); GPU rendering is the cap,
+giving ~23 fps (1 camera) to ~18 fps (3 cameras).
 
 ## Choosing a GPU
 
